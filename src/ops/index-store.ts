@@ -18,7 +18,7 @@ import type { StoredIndexEntry } from '../settings';
  * a plugin that will not start.
  */
 export function readIndex(stored: Record<string, StoredIndexEntry>): LocalIndex {
-  const index: LocalIndex = {};
+  const index = Object.create(null) as LocalIndex;
 
   for (const [path, entry] of Object.entries(stored)) {
     if (!isValidVaultPath(path)) continue;
@@ -39,7 +39,7 @@ export function readIndex(stored: Record<string, StoredIndexEntry>): LocalIndex 
 
 /** Flattens the index back to the plain JSON shape data.json holds. */
 export function writeIndex(index: LocalIndex): Record<string, StoredIndexEntry> {
-  const stored: Record<string, StoredIndexEntry> = {};
+  const stored = Object.create(null) as Record<string, StoredIndexEntry>;
 
   for (const [path, entry] of Object.entries(index)) {
     stored[path] = {
@@ -103,7 +103,7 @@ export class IndexStore {
 
   /** Throws the whole index away. Used before a pull rebuilds it. */
   clear(): void {
-    this.index = {};
+    this.index = Object.create(null) as LocalIndex;
   }
 
   /** Number of tracked files. */

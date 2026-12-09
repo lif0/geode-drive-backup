@@ -1,8 +1,8 @@
-import { Notice, Plugin, normalizePath } from 'obsidian';
+import { Notice, Plugin } from 'obsidian';
 
 import type { BackupState } from './core/backup-state';
 import { rollUpFolders } from './core/backup-state';
-import { hashBytes, toArrayBuffer } from './core/bytes';
+import { hashBytes } from './core/bytes';
 import type { RunRecord } from './core/history';
 import { appendRun, failureOf, recordOf } from './core/history';
 import type { IgnoreRules } from './core/ignore';
@@ -17,14 +17,32 @@ import { DriveClient } from './drive/client';
 import { DeviceFlowAuthProvider } from './drive/device-flow';
 import { PkceAuthProvider } from './drive/pkce-flow';
 import type { BackupEstimate, ExclusionPreview } from './ops/estimate';
-import { estimateBackup, previewExclusions } from './ops/estimate';
+import { previewExclusions } from './ops/estimate';
 import { IndexStore } from './ops/index-store';
-import { runPull } from './ops/pull';
-import type { PushDeps } from './ops/push';
-import { cacheableMtime, loadIgnoreRules, readGitignore, runPush } from './ops/push';
+import {
+  estimateTree,
+  pushTree,
+  pullTree,
+  loadTree,
+  releaseLocal,
+  restoreArchived,
+  type TreeDeps,
+} from './ops/tree-backup';
+import { DeviceStore } from './ops/device-state';
+import { VaultFiles } from './ops/vault-files';
+import { ROOT_PATH } from './drive/tree';
+import { CloudFilesView, CLOUD_VIEW, PlanModal } from './ui/cloud-files';
+import { cacheableMtime, loadIgnoreRules, readGitignore } from './ops/push';
 import type { AuthFlowKind, GeodeSettings, StoredIndexEntry } from './settings';
 import { defaultSettings, hasClientCredentials, migrateSettings } from './settings';
-import type { CancellationToken, CryptoProvider, OperationSummary, Result, VaultIo } from './types';
+import type {
+  CancellationToken,
+  CryptoProvider,
+  OperationSummary,
+  Result,
+  RemoteFile,
+  VaultFileStat,
+} from './types';
 import { err, ioError, vaultPath } from './types';
 import { DeviceCodeModal } from './ui/device-code-modal';
 import { ExclusionsModal } from './ui/exclusions-modal';
@@ -59,6 +77,8 @@ const BADGE_VERIFY_MAX_BYTES = 8 * 1024 * 1024;
 export default class GeodePlugin extends Plugin implements SettingsHost {
   override settings: GeodeSettings = defaultSettings();
 
+  private device!: DeviceStore;
+  private physicalStats: readonly VaultFileStat[] | null = null;
   private readonly keys = new KeyCache();
   private readonly crypto: CryptoProvider = crypto;
   private index = new IndexStore({}, () => Promise.resolve());
@@ -100,11 +120,56 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
 
   override async onload(): Promise<void> {
     this.settings = migrateSettings(await this.loadData());
-    this.index = new IndexStore(this.settings.index, (stored) => this.persistIndex(stored));
+    let deviceId: unknown = this.app.loadLocalStorage('geode-device-id');
+    if (typeof deviceId !== 'string') {
+      deviceId = crypto.randomUUID();
+      this.app.saveLocalStorage('geode-device-id', deviceId);
+    }
+    this.device = await DeviceStore.open(String(deviceId));
+    // Legacy index entries are only useful for paths that still exist here.
+    // Never import a restored data.json as evidence that absent paths were deleted.
+    if (
+      this.settings.schemaVersion === 2 &&
+      !this.device.state.root &&
+      Object.keys(this.settings.index).length
+    ) {
+      for (const [path, entry] of Object.entries(this.settings.index))
+        if (await this.app.vault.adapter.exists(path)) this.device.state.index[path] = entry;
+      this.device.state.history = this.settings.history;
+      await this.device.save();
+      this.settings.index = {};
+      this.settings.history = [];
+      await this.saveData(this.settings);
+    }
+    this.index = new IndexStore(this.device.state.index, (stored) => this.persistIndex(stored));
 
     this.addSettingTab(new GeodeSettingTab(this.app, this, this));
 
     this.registerView(GEODE_VIEW_TYPE, (leaf) => new GeodeProgressView(leaf, this.progress, this));
+    this.registerView(
+      CLOUD_VIEW,
+      (leaf) =>
+        new CloudFilesView(
+          leaf,
+          async (archived) => {
+            const deps = this.operationDeps();
+            const tree = await loadTree(deps);
+            const listing = archived ? await tree.archiveListing() : tree;
+            const local = new Set((await deps.vault.listFiles()).map((f) => f.path));
+            return [...listing.files.values()].map((file) => ({
+              file,
+              local: !archived && local.has(file.path),
+            }));
+          },
+          async (entry, archived) => {
+            if (archived)
+              await this.run('pull', () => restoreArchived(this.operationDeps(), entry.file.id));
+            else if (!entry.local)
+              await this.run('pull', () => pullTree(this.operationDeps(), entry.file.path));
+            else await this.freeSpace(entry.file);
+          },
+        ),
+    );
     this.mountStatusBar();
 
     this.addCommand({
@@ -170,7 +235,23 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
     };
     this.registerEvent(this.app.vault.on('create', repaint));
     this.registerEvent(this.app.vault.on('delete', repaint));
-    this.registerEvent(this.app.vault.on('rename', repaint));
+    this.registerEvent(
+      this.app.vault.on('rename', (file, oldPath) => {
+        this.device.state.moves.push({ from: oldPath, to: file.path });
+        void this.device.save().catch((e: unknown) => new Notice(String(e)));
+        repaint();
+      }),
+    );
+    this.addCommand({
+      id: 'deleted-files',
+      name: 'Restore an archived file',
+      callback: () => void this.browseCloud(true),
+    });
+    this.addCommand({
+      id: 'drive-files',
+      name: 'Browse Drive files',
+      callback: () => void this.browseCloud(),
+    });
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
         repaint();
@@ -374,12 +455,12 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
   /* ------------------------------ operations ------------------------------ */
 
   private async push(): Promise<void> {
-    await this.run('push', () => runPush(this.operationDeps()));
+    await this.run('push', () => pushTree(this.operationDeps()));
   }
 
   private async pull(): Promise<void> {
     // PullDeps and PushDeps are structurally identical, so one wiring serves both.
-    await this.run('pull', () => runPull(this.operationDeps()));
+    await this.run('pull', () => pullTree(this.operationDeps()));
   }
 
   /**
@@ -418,6 +499,18 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
       else this.progress.fail(result.error);
 
       await this.rememberRun(record);
+    } catch (error) {
+      const problem = ioError(error instanceof Error ? error.message : String(error));
+      this.progress.fail(problem);
+      await this.rememberRun(
+        failureOf(
+          kind,
+          problem,
+          this.progress.transferredBytes(),
+          Date.now() - startedAt,
+          Date.now(),
+        ),
+      );
     } finally {
       this.busy = false;
       this.badges?.schedule();
@@ -433,12 +526,14 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
    * scheduled that.
    */
   private async rememberRun(record: RunRecord): Promise<void> {
-    this.settings.history = appendRun(this.settings.history, record);
-    await this.saveData(this.settings);
+    this.device.state.history = appendRun(this.device.state.history, record);
+    await this.device.save();
   }
 
-  private operationDeps(): PushDeps {
+  private operationDeps(): TreeDeps {
     return {
+      device: this.device,
+      confirm: (title, lines) => new PlanModal(this.app, title, lines).ask(),
       vault: this.createVaultIo(),
       drive: new DriveClient(this.authProvider(), this.crypto, this.cancellation),
       crypto: this.crypto,
@@ -490,7 +585,7 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
   private showStatus(): void {
     const lines = [
       this.isConnected() ? 'Connected to Google Drive.' : 'Not connected to Google Drive.',
-      `Folder: ${this.settings.folderName}`,
+      `Folder: ${ROOT_PATH}`,
       `Tracked files: ${String(this.index.size())}`,
       this.settings.encryptionEnabled
         ? `Encryption on (${this.keys.isUnlocked() ? 'unlocked' : 'locked'}), ${String(this.settings.encryptedPrefixes.length)} path rules`
@@ -504,36 +599,35 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
 
   /* -------------------------------- wiring -------------------------------- */
 
-  /**
-   * Vault access for the ops layer.
-   *
-   * Enumerates through `getFiles()`, which covers the notes and attachments
-   * Obsidian tracks and deliberately excludes `.obsidian/` — that folder holds
-   * this plugin's data.json, and with it the Google refresh token.
-   */
-  private createVaultIo(): VaultIo {
-    const adapter = this.app.vault.adapter;
-
-    return {
-      listFiles: () =>
-        Promise.resolve(
-          this.app.vault.getFiles().map((file) => ({
-            path: vaultPath(file.path),
-            mtime: file.stat.mtime,
-            size: file.stat.size,
-          })),
-        ),
-      readBinary: async (path) => new Uint8Array(await adapter.readBinary(normalizePath(path))),
-      writeBinary: (path, data) => adapter.writeBinary(normalizePath(path), toArrayBuffer(data)),
-      exists: (path) => adapter.exists(normalizePath(path)),
-      ensureParentFolder: async (path) => {
-        const segments = path.split('/').slice(0, -1);
-        for (let depth = 1; depth <= segments.length; depth += 1) {
-          const folder = normalizePath(segments.slice(0, depth).join('/'));
-          if (!(await adapter.exists(folder))) await adapter.mkdir(folder);
-        }
+  private createVaultIo(): VaultFiles {
+    return new VaultFiles(
+      this.app.vault.adapter,
+      () => new Set(Object.values(this.device.state.partial).map((p) => p.path)),
+      (files) => {
+        this.physicalStats = files;
       },
-    };
+    );
+  }
+  async browseCloud(archived = false): Promise<void> {
+    const workspace = this.app.workspace;
+    const leaf = workspace.getLeavesOfType(CLOUD_VIEW)[0] ?? workspace.getRightLeaf(false);
+    if (!leaf) return;
+    const existing = leaf.view instanceof CloudFilesView;
+    if (!existing) await leaf.setViewState({ type: CLOUD_VIEW, active: true });
+    await workspace.revealLeaf(leaf);
+    if ((archived || existing) && leaf.view instanceof CloudFilesView)
+      await leaf.view.show(archived);
+  }
+  private async freeSpace(file: RemoteFile) {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      await releaseLocal(this.operationDeps(), file);
+    } catch (error) {
+      new Notice(String(error));
+    } finally {
+      this.busy = false;
+    }
   }
 
   /** Builds the auth provider, rebuilding it if the user switched flows. */
@@ -561,12 +655,8 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
   }
 
   private async persistIndex(stored: Record<string, StoredIndexEntry>): Promise<void> {
-    this.settings.index = stored;
-    // Straight to disk, deliberately not through saveSettings. This runs every
-    // 25 files, and saveSettings reloads .gitignore and rescans the vault to
-    // repaint the explorer dots — thirty times over a push, for rules that
-    // cannot have changed since it started.
-    await this.saveData(this.settings);
+    this.device.state.index = stored;
+    await this.device.save();
   }
 
   /* ---------------------------- SettingsHost ------------------------------ */
@@ -619,7 +709,7 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
   }
 
   backupFolderName(): string {
-    return this.settings.folderName;
+    return ROOT_PATH;
   }
 
   /**
@@ -636,7 +726,9 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
     this.busy = true;
     this.cancelRequested = false;
     try {
-      return await estimateBackup(this.operationDeps());
+      return await estimateTree(this.operationDeps());
+    } catch (error) {
+      return err(ioError(String(error)));
     } finally {
       this.busy = false;
       this.progress.idle();
@@ -671,7 +763,7 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
 
   /** The finished runs, newest first. */
   runHistory(): readonly RunRecord[] {
-    return this.settings.history;
+    return this.device.state.history;
   }
 
   /**
@@ -688,7 +780,7 @@ export default class GeodePlugin extends Plugin implements SettingsHost {
       size: file.stat.size,
     }));
 
-    return summarizeVault(files, this.index.snapshot(), (path) =>
+    return summarizeVault(this.physicalStats ?? files, this.index.snapshot(), (path) =>
       isIgnored(this.ignoreRules, path),
     );
   }

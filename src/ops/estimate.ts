@@ -47,6 +47,7 @@ export type ChangeKind = 'add' | 'modify' | 'move' | 'delete' | 'conflict';
 
 /** One line of the dry run, for a panel that lists the files rather than counts. */
 export interface ChangedFile {
+  readonly from?: VaultPath;
   readonly path: VaultPath;
   readonly kind: ChangeKind;
   /** Plaintext bytes this would send. Zero for a move, a delete or a conflict. */

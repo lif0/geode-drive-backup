@@ -232,3 +232,39 @@ describe('dictionary writes', () => {
     expect(requestUrl.mock.calls[0]?.[0].method).toBe('PATCH');
   });
 });
+
+it('resumes a 12 GiB upload from the acknowledged byte offset without reading preceding bytes', async () => {
+  const length = 12 * 1024 ** 3;
+  const start = length - 256 * 1024;
+  requestUrl.mockResolvedValueOnce({
+    status: 308,
+    headers: { Range: 'bytes=0-' + String(start - 1) },
+    text: '',
+    json: null,
+    arrayBuffer: new ArrayBuffer(0),
+  });
+  respond({ id: 'archive-id', name: 'archive_12gb.zip' });
+  const read = vi.fn((a: number, b: number) => Promise.resolve(new Uint8Array(b - a)));
+  const result = await client().putSource(
+    driveFileId('archive-id'),
+    true,
+    folder,
+    'archive_12gb.zip',
+    { v: '3', enc: '0' },
+    { length, read },
+    vi.fn(),
+    {
+      session: {
+        url: 'https://www.googleapis.com/upload/session',
+        fileId: 'archive-id',
+        fingerprint: 'hash',
+      },
+      save: vi.fn(),
+    },
+  );
+  expect(result.ok).toBe(true);
+  expect(read.mock.calls).toEqual([[start, length]]);
+  expect(requestUrl.mock.calls[1]?.[0].headers?.['Content-Range']).toBe(
+    `bytes ${String(start)}-${String(length - 1)}/${String(length)}`,
+  );
+});

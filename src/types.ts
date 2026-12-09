@@ -255,7 +255,7 @@ export interface LocalFile {
 /** One Geode file in the Drive folder, with its name already decoded to a path. */
 export interface RemoteFile {
   readonly id: DriveFileId;
-  readonly name: DriveName;
+  readonly name: string;
   readonly path: VaultPath;
   /** Empty string when Drive omits it, which it does for some file types. */
   readonly md5: string;
@@ -342,6 +342,7 @@ export interface PullPlan {
 
 /** What a finished push or pull did. Rendered as the closing Notice. */
 export interface OperationSummary {
+  readonly details?: readonly { action: string; result: string }[];
   readonly operation: 'push' | 'pull';
   /** True if the user stopped the run. Everything already done still counts. */
   readonly cancelled: boolean;

@@ -44,6 +44,7 @@ export interface ProgressHost {
   setExclusionRuleEnabled(position: number, enabled: boolean): Promise<void>;
 
   pushNow(): Promise<void>;
+  browseCloud(archived?: boolean): Promise<void>;
   pullNow(): Promise<void>;
   /** A dry run: what a push would send, and how full Drive is. */
   estimateBackup(): Promise<Result<BackupEstimate>>;

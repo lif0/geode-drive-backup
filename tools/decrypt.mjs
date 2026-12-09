@@ -18,9 +18,18 @@
  *   MAGIC "OBEV" (4) | VERSION 0x01 (1) | SALT (16) | NONCE (12) | AES-256-GCM ciphertext+tag
  * Key: PBKDF2-SHA256, 600000 iterations, 32-byte key, salt taken from the header.
  */
-import { webcrypto } from 'node:crypto';
+import { createDecipheriv, pbkdf2Sync, randomUUID, webcrypto } from 'node:crypto';
 import {
   existsSync,
+  openSync,
+  closeSync,
+  readSync,
+  writeSync,
+  unlinkSync,
+  linkSync,
+  copyFileSync,
+  constants,
+  createReadStream,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -29,8 +38,10 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { tmpdir } from 'node:os';
+import { pipeline } from 'node:stream/promises';
 import { createInterface } from 'node:readline';
 
 /** @typedef {import('node:crypto').webcrypto.CryptoKey} CryptoKey */
@@ -355,26 +366,126 @@ async function verifyVectors(path) {
   console.log(`\n${passed} vectors verified against tools/decrypt.mjs.`);
 }
 
-/**
- * @param {string} file
- * @param {Record<string, string | boolean>} flags
- */
+/** @param {number} fd @param {number} start @param {number} size */
+function readRange(fd, start, size) {
+  const block = Buffer.alloc(size);
+  let done = 0;
+  while (done < size) {
+    const read = readSync(fd, block, done, size - done, start + done);
+    if (!read) throw new Error('Unexpected end of container.');
+    done += read;
+  }
+  return block;
+}
+
+/** @param {number} fd @param {Buffer} bytes */
+function writeAll(fd, bytes) {
+  let offset = 0;
+  while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset);
+}
+
+/** Decrypt in bounded memory, exposing output only after authentication.
+ * @param {string} file @param {string | null} out @param {string} passphrase */
+async function decryptFile(file, out, passphrase) {
+  const size = statSync(file).size;
+  if (out) mkdirSync(dirname(out), { recursive: true });
+  const temp = join(out ? dirname(out) : tmpdir(), '.geode-' + randomUUID() + '.part');
+  const input = openSync(file, 'r');
+  const writer = openSync(temp, 'wx', 0o600);
+  try {
+    const prefix = readRange(input, 0, 21);
+    if (!isContainer(prefix)) throw new Error('Missing OBEV header.');
+    const key = pbkdf2Sync(passphrase, prefix.subarray(5, 21), ITERATIONS, 32, 'sha256');
+    const block = 8 * 1024 * 1024;
+    if (prefix[4] === 1) {
+      if (size < HEADER_LENGTH + 16) throw new Error('Truncated container.');
+      const decipher = createDecipheriv('aes-256-gcm', key, readRange(input, 21, 12));
+      decipher.setAuthTag(readRange(input, size - 16, 16));
+      for (let pos = HEADER_LENGTH; pos < size - 16; pos += block)
+        writeAll(writer, decipher.update(readRange(input, pos, Math.min(block, size - 16 - pos))));
+      writeAll(writer, decipher.final());
+    } else if (prefix[4] === 2) {
+      const header = readRange(input, 0, 45);
+      const length = header.readUInt32BE(37) * 0x100000000 + header.readUInt32BE(41);
+      if (
+        !Number.isSafeInteger(length) ||
+        length <= 0 ||
+        45 + length + 28 * Math.ceil(length / block) !== size
+      )
+        throw new Error('Invalid framed container length.');
+      let pos = 45;
+      for (let i = 0; i < Math.ceil(length / block); i++) {
+        const frame = readRange(input, pos, Math.min(block, length - i * block) + 28);
+        const decipher = createDecipheriv('aes-256-gcm', key, frame.subarray(0, 12));
+        const ordinal = Buffer.alloc(4);
+        ordinal.writeUInt32BE(i);
+        decipher.setAAD(Buffer.concat([header, ordinal]));
+        decipher.setAuthTag(frame.subarray(-16));
+        writeAll(writer, decipher.update(frame.subarray(12, -16)));
+        writeAll(writer, decipher.final());
+        pos += frame.length;
+      }
+    } else throw new Error('Unsupported OBEV version.');
+    if (out) linkSync(temp, out);
+    else await pipeline(createReadStream(temp), process.stdout, { end: false });
+  } finally {
+    closeSync(input);
+    closeSync(writer);
+    unlinkSync(temp);
+  }
+}
+
+/** @param {string} file @param {Record<string,string|boolean>} flags */
 async function decryptOne(file, flags) {
-  const container = new Uint8Array(readFileSync(resolve(file)));
-  if (!isContainer(container)) {
-    throw new Error(`${file} is not encrypted — it has no OBEV header. Copy it as it is.`);
-  }
-
-  const plaintext = await openContainer(container, await resolvePassphrase(flags));
   const out = flags['out'];
+  await decryptFile(
+    resolve(file),
+    typeof out === 'string' && out ? resolve(out) : null,
+    await resolvePassphrase(flags),
+  );
+}
 
-  if (typeof out === 'string' && out.length > 0) {
-    mkdirSync(dirname(resolve(out)), { recursive: true });
-    writeFileSync(resolve(out), plaintext);
-    console.error(`Wrote ${out} (${plaintext.length} bytes)`);
-  } else {
-    process.stdout.write(plaintext);
+/** @param {string} root @param {string} out @param {Record<string,string|boolean>} flags */
+async function recoverTree(root, out, flags) {
+  if (!lstatSync(root).isDirectory()) throw new Error('Invalid data folder.');
+  if (out === root || out.startsWith(root + sep))
+    throw new Error('Choose an output outside data/.');
+  if (existsSync(out) && readdirSync(out).length)
+    throw new Error('Restore into a new or empty output directory.');
+  const directories = [''];
+  const files = [];
+  const names = new Set();
+  for (const dir of directories) {
+    for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+      if (entry.name.includes('\\') || entry.name.includes(':'))
+        throw new Error('Unsafe entry: ' + entry.name);
+      const path = join(dir, entry.name);
+      const normalized = path.normalize('NFC').toLowerCase();
+      if (names.has(normalized)) throw new Error('Duplicate or case-colliding path: ' + path);
+      names.add(normalized);
+      if (entry.isDirectory()) directories.push(path);
+      else if (entry.isFile()) files.push(path);
+      else throw new Error('Unsupported filesystem entry: ' + path);
+    }
   }
+  for (const dir of directories) mkdirSync(join(out, dir), { recursive: true });
+  let passphrase;
+  for (const path of files) {
+    const source = join(root, path),
+      target = join(out, path);
+    const fd = openSync(source, 'r');
+    let encrypted;
+    try {
+      encrypted = statSync(source).size >= 5 && isContainer(readRange(fd, 0, 5));
+    } finally {
+      closeSync(fd);
+    }
+    if (encrypted) {
+      passphrase ??= await resolvePassphrase(flags);
+      await decryptFile(source, target, passphrase);
+    } else copyFileSync(source, target, constants.COPYFILE_EXCL);
+  }
+  console.error(`Restored ${files.length} files.`);
 }
 
 /**
@@ -385,6 +496,8 @@ async function decryptOne(file, flags) {
  * @param {Record<string, string | boolean>} flags
  */
 async function decryptDirectory(inputDir, outputDir, flags) {
+  const tree = join(resolve(inputDir), 'data');
+  if (existsSync(tree)) return recoverTree(tree, resolveOutputDirectory(outputDir), flags);
   const dictionary = readDictionary(resolve(inputDir));
   const objectsDir = join(resolve(inputDir), 'objects');
   if (

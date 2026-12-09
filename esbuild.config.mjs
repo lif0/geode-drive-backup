@@ -15,7 +15,7 @@ const options = {
   entryPoints: ['src/main.ts'],
   bundle: true,
   // Obsidian supplies this module at runtime.
-  external: ['obsidian'],
+  external: ['obsidian', 'node:fs/promises', 'node:crypto'],
   format: 'cjs',
   platform: 'browser',
   target: 'es2018',

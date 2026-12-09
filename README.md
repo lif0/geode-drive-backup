@@ -12,7 +12,7 @@
 GeodeDrive backs up your Obsidian vault to **your own** Google Drive, and can also encrypt selected
 files and folders.
 
-Works on desktop and on phones — no Node APIs, no `fetch`, no runtime dependencies.
+Geode connects directly to Google Drive. Desktop uses filesystem range reads for large files. Mobile uses the vault adapter and its local resource server.
 
 ![panel](docs/assets/panel.png)
 
@@ -190,7 +190,7 @@ stops within a megabyte instead of at the end.
 Connect Google account   →   Push changes to Drive
 ```
 
-The first push creates the Drive folder (default name: `Geode`) and uploads everything. Later
+The first push creates `My Drive/backups/obsidian valut/data/` and uploads the vault. Later
 pushes upload only what changed.
 
 ### Restoring on a new device
@@ -199,7 +199,7 @@ pushes upload only what changed.
 Install Geode  →  paste the same client ID + secret  →  Connect  →  Pull vault from Drive
 ```
 
-Pull downloads every file and rebuilds the folder tree from the encoded names. If the vault already
+Pull restores the original folder tree. Set **Skip on bulk download** before pulling to leave selected files in Drive. If the vault already
 has a file at an incoming path and GeodeDrive cannot prove the two are identical, the incoming copy is
 written as `note (from drive).md` instead — repeated collisions become `(from drive 2)`,
 `(from drive 3)` and so on. **Pull never deletes and never overwrites.**
@@ -291,8 +291,7 @@ a dozen rows you can actually read — and a folder called `Journal` sitting amo
 is impossible to miss. Heaviest first, because what an exclusion is worth is almost always
 concentrated in two or three folders.
 
-Obsidian hides dotfiles and dot-folders from plugins altogether, so `.obsidian/`, `.git/`, `.idea/`
-and friends were never in the backup and rules about them do nothing either way.
+The filesystem scan includes hidden directories, empty directories, and Geode’s own settings and Google refresh token. Desktop scans regular files and directories and skips symlinks.
 
 ---
 
@@ -303,7 +302,7 @@ they leave the device.
 
 - **Cipher:** AES-256-GCM, fresh random 12-byte nonce per file, per push.
 - **Key:** PBKDF2-SHA256, 600,000 iterations, 32-byte key, 16-byte random salt per vault.
-- **Container:** `MAGIC "OBEV" | VERSION 0x01 | SALT (16) | NONCE (12) | ciphertext+tag`.
+- **Container:** OBEV v1 for small files, framed OBEV v2 for large files.
 
 The key is derived once per unlock and cached in memory — deriving it per file would freeze
 Obsidian on any real vault. It is cleared when the plugin unloads. The passphrase itself is never
@@ -331,13 +330,9 @@ changed nothing on disk.
 
 ### Limitations you should know about
 
-- **File names and the replacement dictionary are not encrypted.** Paths are tokenized and
-  base64url-encoded, not encrypted. Anyone with access to the backup can recover its paths.
-- **File sizes are not hidden.** A container is the plaintext length plus 49 bytes.
-- **There is no recovery.** Forget the passphrase and the encrypted files are gone — for you and
-  for everyone else.
-- Whether a file is encrypted is decided by the `OBEV` header on download, not by the extension and
-  not by the `enc` flag in Drive metadata. Both of those drift; the header does not.
+- Paths and file sizes are visible in Drive.
+- Files up to 4 MiB use the original OBEV v1 container. Larger new uploads use OBEV v2 with individually authenticated 8 MiB AES-GCM frames. A header binds each frame to its file, length and position.
+- Encrypted transfers need temporary disk space. Keep the passphrase for recovery. Large legacy v1 downloads require desktop or the standalone recovery tool.
 
 ---
 
@@ -347,23 +342,11 @@ changed nothing on disk.
 build step. Copy that one file next to a downloaded Drive folder and you can get your notes back
 with nothing but Node and your passphrase.
 
-Download the whole backup root, including `__geode_dictionary.json` and `objects/`. Without the dictionary, tokenized
-paths cannot be restored. `--dir` requires a new or empty output directory and validates all
-names before writing; duplicate paths and unknown tokens are errors.
+Download the backup root containing `data/`. For a 0.2 backup keep its dictionary and `objects/` together. Restore into a new or empty directory.
 
 ```bash
-# One file to stdout
-node tools/decrypt.mjs objects/bm90ZS5tZA
-
-# One file to disk
-node tools/decrypt.mjs objects/bm90ZS5tZA -o note.md
-
-# Rebuild a whole vault from a downloaded Drive folder:
-# decodes the names, decrypts what is encrypted, copies the rest through
-GEODE_PASSPHRASE='…' node tools/decrypt.mjs --dir ./downloaded-Geode --out ./restored
-
-# Prove this tool agrees with the plugin
-node tools/decrypt.mjs --verify-vectors test/vectors.json
+node tools/decrypt.mjs --dir ./downloaded-backup --out ./restored
+node tools/decrypt.mjs ./downloaded-backup/data/Journal/today.md -o ./today.md
 ```
 
 The passphrase comes from `--passphrase`, else `GEODE_PASSPHRASE`, else an interactive prompt.
@@ -383,135 +366,28 @@ ones.
 
 ## How change detection works
 
-GeodeDrive decides a file is stale by comparing the SHA-256 of its **plaintext** against a local index in
-`data.json`.
-
-This matters more than it sounds. Encrypted files get a fresh nonce on every push, so their
-ciphertext — and therefore the Drive `md5Checksum` — changes every single time, even when the note
-did not. Any staleness check based on remote checksums would re-upload the entire vault on every
-run. The plaintext hash is the only signal that stays still.
-
-The remote md5 is used for exactly one thing: noticing that **another device** rewrote a file since
-this one last pushed it. That is a conflict, and GeodeDrive refuses to overwrite it.
-
-The plaintext hash never leaves your device. Uploading it for an encrypted file would let anyone
-confirm a guess at its contents.
-
-Consequences worth knowing:
-
-- A file whose modification time **and** size both still match the index keeps its recorded hash and
-  is never opened. On a large vault where little changed, a push stats every file but reads almost
-  none of them. Staleness is still decided only by sha256 — mtime is never evidence that a file
-  changed, only that it might have.
-- That shortcut needs the clock to be finer than the edits. FAT32 — which is what an Android SD card
-  usually is — rounds timestamps to two seconds, so an edit landing inside the same tick that leaves
-  the length alone would be invisible to it, forever. A hash taken from a file whose timestamp is
-  younger than one tick is therefore recorded as uncacheable and the file is read once more next time.
-- Pull takes no such shortcut and hashes everything. It is the operation you run when something has
-  already gone wrong, and the cost of guessing there is deciding a local file matches the backup and
-  declining to bring the backup down beside it.
-- Paths are normalised to Unicode NFC. macOS hands back `é` as `e` plus a combining accent while
-  Windows and Linux use a single code point; left alone, the same note goes up twice under two
-  different names and conflicts with itself forever.
-- Losing `data.json` is not fatal. The next push sees files it has no record of, finds them already
-  on Drive, and reports them as conflicts rather than clobbering them. Pull rebuilds the index.
-- An index entry for a path that is gone from the vault **and** from Drive is dropped, so
-  `data.json` does not grow forever and the tracked-file count stays honest.
-- `.obsidian/` is never backed up. That is where `data.json` lives — and with it your Google refresh
-  token.
-
-### Talking to Drive
-
-- **Throttling is expected, not an error.** Drive answers a burst of uploads with 429 or a transient
-  5xx as a matter of course. Those are retried with a jittered exponential backoff, honouring
-  `Retry-After`, up to five attempts. A rate-limit 403 is retried; a `storageQuotaExceeded` 403 —
-  the one that means your Drive is full — is not, because waiting will not fix it. Cancel is checked
-  while waiting, so a stop does not have to sit out a twenty-second pause.
-- **A run that keeps failing the same way stops.** Five consecutive network or credential failures
-  end the run and say so, instead of grinding through two thousand files to report one problem two
-  thousand times. Everything already transferred is recorded.
-- **Files over 5 MB go through a resumable upload session, 1 MB at a time.** Google documents the
-  multipart route for 5 MB and under, and a vault's big attachments are exactly the files a backup
-  must not drop. Sending them in chunks costs a round trip per megabyte and buys the only mid-file
-  progress available, plus a Cancel that works inside one file. Large downloads use ranged requests
-  for the same reason.
-- **The cached folder id is checked, not trusted.** Trash the Drive folder or connect a different
-  Google account and listing it still succeeds — it just comes back empty, which reads as "Drive
-  lost the whole vault". One request per run turns that into a lookup by name.
-- **Two Drive files can claim one vault path.** Drive has no unique-name constraint, so two devices
-  creating the same note in the same minute produces exactly that. GeodeDrive uses the newer one, makes
-  the same choice on every device, and says so in the summary rather than hiding the other copy.
+Push compares plaintext SHA-256 against a device-local index. Size and modification time allow unchanged files to skip hashing. The Drive file ID identifies a file across renames, and the Drive checksum verifies the bytes sent or received. Geode stores its index, rename events and incomplete transfer state in the device’s IndexedDB. Restoring plugin settings does not import pending deletions.
 
 ### Storage layout in Drive
 
-Service files live in the backup root; vault files live in its flat `objects/` subfolder:
-
-```
-Geode/
-  __geode_dictionary.json
-  __geode_dictionary.previous.json  ← previous dictionary, after its first update
-  __keycheck
-  objects/
-    bm90ZS5tZA                     ← base64url("note.md")
-    <base64url of tokenized path>
+```text
+My Drive/backups/obsidian valut/
+  data/       original vault paths, including .obsidian/
+  deleted/    archived files grouped by push timestamp and original path
+  history/    per-run JSON with file operations and outcomes
+  format.json
+  __keycheck  present when encryption has been used
 ```
 
-In **Settings → File name replacements**, add literal fragments such as `Data Structures`
-and `algocode.io`. Each gets a permanent numeric ID. A path is scanned left to right, replacing
-the longest enabled match with `{ID}`. Literal `{` and `}` become `{{` and `}}`; expansions are
-never decoded recursively. Matching is case-sensitive and paths/rules use Unicode NFC.
+The first push from 0.2 previews migration and moves existing objects into the tree by Drive ID. An interrupted migration continues from the objects remaining in the old folder. With the Google `drive.file` scope Geode can reuse only folders visible to its OAuth client.
 
-Rules cannot be edited or removed. Disable a rule to stop using it for new names; it remains
-available to decode old names. Adding a rule does not rename or re-upload existing files.
-Moving an unchanged file still only renames its Drive copy. Files are compared by their decoded
-paths, so different encodings of the same path do not cause another upload.
+### Working with a partial local vault
 
-Push reads and reconciles the dictionary first. All planned new names must round-trip and fit
-the 240-character ASCII budget before any backup mutation. If one is too long, add a replacement
-rule and retry. This bounds the file-name component, not the entire download destination path.
-Updated dictionaries are published **before** files use new IDs; the previous dictionary is saved
-first. Missing, malformed, conflicting or duplicate dictionaries stop the operation. A previous
-dictionary may lack recent IDs: restore the latest valid dictionary, including a local copy from
-plugin settings when necessary, rather than blindly rolling back. The dictionary contains no
-plaintext content hashes or credentials. `appProperties` carries only `{ v, enc }`.
-
-**One writing device is supported. Concurrent dictionary updates are not coordinated.**
-This layout has no migration from flat backups: choose a new empty Drive folder.
-Names are plain base64url without a prefix; the format version is stored in the dictionary.
-Pull and estimates never create objects/. If an existing backup loses this directory, operations stop.
-
-Every data upload names `objects/` as its parent, so nothing GeodeDrive writes can land anywhere else — and
-`drive.file` means it cannot even see the rest of your Drive.
-
-The folder is created in the root of My Drive, and the plugin offers no way to choose somewhere
-else: with `drive.file` it has no visibility into your folder tree, so it has no parent id to write.
-If you want it filed somewhere tidier, **drag it there once in the Drive web UI**. GeodeDrive addresses
-the folder by its file id, so the move is invisible to it; and if `data.json` is ever lost, the
-fallback lookup searches by name with no parent constraint and finds it wherever you put it.
-
----
-
-## Settings reference
-
-| Setting                         | Default      | Notes                                                  |
-| ------------------------------- | ------------ | ------------------------------------------------------ |
-| Client ID / secret              | empty        | Your own Google OAuth client                           |
-| Sign-in method                  | Device       | Switch to PKCE only if Google rejects the device flow  |
-| Drive folder name               | `Geode`      | Changing it after a push points at a new folder        |
-| Respect the vault's .gitignore  | off          | Reads the root `.gitignore` and skips what it excludes |
-| Never upload these paths        | empty        | Your own rules, `.gitignore` syntax, applied after it  |
-| Mark files in the file explorer | on           | A dot per file and folder: green, orange or grey       |
-| Encrypt selected paths          | off          | Enables the prefix list below                          |
-| Encrypted paths                 | empty        | One prefix per line                                    |
-| Ask for the passphrase          | Once/session | Or on every push and pull                              |
-| **Mirror deletions to Drive**   | **off**      | On, a local delete permanently removes the Drive copy  |
-
-> **On mirroring deletions:** with it off, a file you delete locally stays in the backup — which is
-> usually the entire point of having one. With it on, pushing deletes the Drive copy permanently,
-> bypassing the Drive trash. A backup that forgets what you deleted cannot get it back for you.
->
-> Exclusions are exempt. Even with mirroring on, adding a path to `.gitignore` never deletes its
-> Drive copy — an excluded file is one GeodeDrive stops touching, not one you asked it to erase.
+- **Skip on bulk download** accepts one pattern per line, such as `*.mp4` or `archive_12gb.zip`. Upload exclusions are configured separately.
+- **Browse Drive files** opens the sidebar catalog. Expand a folder and choose **Download** to restore a single entry. **Free space** verifies the cloud and local copies before removing the local bytes.
+- **Push** previews operations with paths. Confirmed local deletions move into `deleted/` when **Mirror deletions** is enabled (default). Cloud-only files stay in `data/`.
+- **Restore an archived file** returns the object to `data/` and downloads it. If the original name is occupied, the restored copy gets a free name.
+- **History** shows per-file results. Its JSON records describe operations. Drive controls retention of previous file contents.
 
 ---
 

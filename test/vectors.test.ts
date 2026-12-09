@@ -88,7 +88,7 @@ describe('golden vectors', () => {
 
         const opened = await decrypt(crypto, key.value, container);
         if (!opened.ok) throw new Error(opened.error.message);
-        expect(opened.value).toEqual(expected);
+        expect(Buffer.compare(opened.value, expected)).toBe(0);
       });
 
       it('reproduces the recorded container exactly', { timeout: SLOW }, async () => {

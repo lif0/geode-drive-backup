@@ -97,6 +97,10 @@ GeodeDrive 只申请一个权限范围——`https://www.googleapis.com/auth/dri
 
 ---
 
+## 0.3 版
+
+备份保留原始路径，包括 `.obsidian/`，存放在 `backups/obsidian valut/data/`。通过 **Skip on bulk download** 排除视频或 ZIP 文件，在 **Browse Drive files** 中可单独下载。本地删除的文件归档到 `deleted/`，操作记录在 `history/`。以下使用说明对应 0.2 版。详见 [0.3 版指南](../README.md)。
+
 ## 使用
 
 命令面板（`Ctrl/Cmd+P`）里有七个命令。此外还有侧边栏图标和状态栏项——两者都会打开面板——设置页

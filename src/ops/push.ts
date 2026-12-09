@@ -1,5 +1,5 @@
-import { hashBytes, utf8Decode } from '../core/bytes';
-import { encrypt, unlockVault } from '../core/container';
+import { bytesEqual, hashBytes, utf8Decode } from '../core/bytes';
+import { decodeContainer, encrypt, unlockVault } from '../core/container';
 import { planPush } from '../core/diff';
 import type { IgnoreRules } from '../core/ignore';
 import { isIgnored, parseIgnore } from '../core/ignore';
@@ -212,7 +212,7 @@ export async function collectLocalFiles(
  * Runs before any upload. A wrong passphrase aborts the whole push with nothing
  * written, locally or remotely.
  */
-async function unlockIfNeeded(
+export async function unlockIfNeeded(
   deps: PushDeps,
   folderId: DriveFileId,
   keycheckId: DriveFileId | null,
@@ -220,16 +220,21 @@ async function unlockIfNeeded(
 ): Promise<Result<Bytes | null>> {
   if (!needed) return ok(null);
 
-  if (deps.keys.isUnlocked() && deps.settings.passphrasePrompt === 'once-per-session') {
-    const salt = deps.keys.getSalt();
-    if (salt !== null) return ok(salt);
-  }
-
   let existing: Bytes | null = null;
   if (keycheckId !== null) {
     const downloaded = await deps.drive.download(keycheckId);
     if (!downloaded.ok) return downloaded;
     existing = downloaded.value;
+    const salt = deps.keys.getSalt();
+    const parts = decodeContainer(existing);
+    if (!parts.ok) return parts;
+    if (
+      deps.keys.isUnlocked() &&
+      deps.settings.passphrasePrompt === 'once-per-session' &&
+      salt &&
+      bytesEqual(salt, parts.value.salt)
+    )
+      return ok(salt);
   }
 
   const passphrase = await deps.requestPassphrase(existing === null);

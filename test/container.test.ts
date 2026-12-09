@@ -135,7 +135,7 @@ describe('encrypt / decrypt', () => {
 
     const opened = await decrypt(crypto, key, sealed.value);
     if (!opened.ok) throw new Error(opened.error.message);
-    expect(opened.value).toEqual(plaintext);
+    expect(Buffer.compare(opened.value, plaintext)).toBe(0);
   });
 
   it(

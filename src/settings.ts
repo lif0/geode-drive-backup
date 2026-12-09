@@ -53,6 +53,7 @@ export interface GeodeSettings {
    * so a `!` here can bring back something the repository excluded.
    */
   excludedPaths: string[];
+  pullExcluded: string[];
   /** Mark files and folders in Obsidian's file explorer with their backup state. */
   showFileBadges: boolean;
   encryptionEnabled: boolean;
@@ -68,7 +69,7 @@ export interface GeodeSettings {
 }
 
 /** Bump when a field changes meaning, and handle the old shape in migrateSettings. */
-export const SETTINGS_SCHEMA_VERSION = 1;
+export const SETTINGS_SCHEMA_VERSION = 2;
 
 /** Factory defaults. `satisfies` makes a missing or misspelled key a compile error. */
 export const DEFAULT_SETTINGS = {
@@ -83,11 +84,12 @@ export const DEFAULT_SETTINGS = {
   dictionaryFolderId: null,
   useGitignore: false,
   excludedPaths: [],
+  pullExcluded: [],
   showFileBadges: true,
   encryptionEnabled: false,
   encryptedPrefixes: [],
   passphrasePrompt: 'once-per-session',
-  mirrorDeletions: false,
+  mirrorDeletions: true,
   index: {},
   history: [],
   schemaVersion: SETTINGS_SCHEMA_VERSION,
@@ -191,6 +193,7 @@ export function defaultSettings(): GeodeSettings {
     ...DEFAULT_SETTINGS,
     pathDictionary: emptyDictionary(),
     excludedPaths: [],
+    pullExcluded: [],
     encryptedPrefixes: [],
     index: {},
     history: [],
@@ -238,7 +241,8 @@ export function migrateSettings(raw: unknown): GeodeSettings {
     encryptionEnabled: readBoolean(raw, 'encryptionEnabled', false),
     encryptedPrefixes: readStringArray(raw, 'encryptedPrefixes'),
     passphrasePrompt,
-    mirrorDeletions: readBoolean(raw, 'mirrorDeletions', false),
+    mirrorDeletions: raw['schemaVersion'] === 2 ? readBoolean(raw, 'mirrorDeletions', true) : true,
+    pullExcluded: readStringArray(raw, 'pullExcluded'),
     index: readIndex(raw, 'index'),
     history: readHistory(raw, 'history'),
     schemaVersion: SETTINGS_SCHEMA_VERSION,

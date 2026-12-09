@@ -230,6 +230,9 @@ function renderStatus(body: HTMLElement, ctx: PanelContext): void {
   });
   push.disabled = !ready;
   pull.disabled = !ready;
+  const cloud = actions.createEl('button', { text: 'Drive files' });
+  cloud.disabled = !ready;
+  cloud.onclick = () => void ctx.host.browseCloud();
 
   if (progress.running) renderRunning(body, ctx);
   else if (!host.isConnected()) renderFirstRun(body, ctx);
@@ -688,7 +691,7 @@ function renderChangeList(body: HTMLElement, changes: readonly ChangedFile[]): v
 
     const text = row.createDiv({ cls: 'geode-row-text' });
     text.createDiv({ cls: 'geode-row-title', text: baseName(change.path) });
-    const folder = folderOf(change.path);
+    const folder = change.from ? change.from + ' → ' + change.path : folderOf(change.path);
     if (folder.length > 0) text.createDiv({ cls: 'geode-row-sub', text: folder });
 
     row.createDiv({
@@ -710,6 +713,9 @@ function renderChangeList(body: HTMLElement, changes: readonly ChangedFile[]): v
 /* -------------------------------------------------------------------------- */
 
 function renderHistory(body: HTMLElement, ctx: PanelContext): void {
+  const archive = body.createEl('button', { text: 'Restore archived file' });
+  archive.disabled = !ctx.host.isConnected() || ctx.host.isBusy();
+  archive.onclick = () => void ctx.host.browseCloud(true);
   const history = ctx.host.runHistory();
 
   if (history.length === 0) {
@@ -739,6 +745,12 @@ function renderHistory(body: HTMLElement, ctx: PanelContext): void {
 
     text.createDiv({ cls: 'geode-row-sub', text: describeRun(record) }).style.direction = 'ltr';
 
+    if (record.details?.length) {
+      const details = text.createEl('details');
+      details.createEl('summary', { text: 'File operations' });
+      for (const row of record.details)
+        details.createDiv({ text: row.action + ' · ' + row.result });
+    }
     // The message is the only part a person cannot reconstruct from the counts,
     // so it is spelled out rather than folded into the line above.
     if (record.message.length > 0 && record.outcome !== 'cancelled') {
@@ -1253,7 +1265,7 @@ function renderSettings(body: HTMLElement, ctx: PanelContext): void {
         },
         {
           name: 'Mirror deletions',
-          desc: 'Let a file deleted here be deleted from Drive too',
+          desc: 'Move locally deleted files into the dated deleted/ archive',
           control: {
             kind: 'toggle',
             on: settings.mirrorDeletions,

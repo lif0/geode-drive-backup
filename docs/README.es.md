@@ -110,6 +110,10 @@ a pedir cuando hacen falta.
 
 ---
 
+## Versión 0.3
+
+La copia conserva los nombres originales en `backups/obsidian valut/data/`, incluida la carpeta `.obsidian/`. **Skip on bulk download** permite omitir vídeos o archivos ZIP. **Browse Drive files** permite descargarlos individualmente. Los archivos eliminados se archivan en `deleted/` y las operaciones se registran en `history/`. Las secciones de uso siguientes describen la versión 0.2. Consulta la [guía de la versión 0.3](../README.md).
+
 ## Uso
 
 Hay siete comandos en la paleta (`Ctrl/Cmd+P`). Además hay un icono en la cinta y un elemento en la

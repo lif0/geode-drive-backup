@@ -31,6 +31,7 @@ export type RunOutcome =
 
 /** One finished run. */
 export interface RunRecord {
+  readonly details?: readonly { action: string; result: string }[];
   /** When it ended, as epoch milliseconds. */
   readonly at: number;
   readonly operation: 'push' | 'pull';
@@ -67,6 +68,7 @@ export function recordOf(
   return {
     at,
     operation: summary.operation,
+    ...(summary.details ? { details: summary.details } : {}),
     outcome: summary.cancelled
       ? 'cancelled'
       : summary.failures.length > 0 || summary.conflicts.length > 0

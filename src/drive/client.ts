@@ -33,6 +33,7 @@ import {
   ok,
   vaultPath,
 } from '../types';
+import type { UploadSession } from '../ops/device-state';
 import type { AuthProvider } from './auth-provider';
 import type { DriveFileDto } from './dto';
 import {
@@ -137,6 +138,11 @@ export function uploadChunkSize(totalBytes: number): number {
 const CHUNK_THRESHOLD_BYTES = MULTIPART_MAX_BYTES;
 
 /** Told how many bytes have crossed so far. Never called with a decrease. */
+export interface ByteSource {
+  readonly length: number;
+  read(start: number, end: number): Promise<Bytes>;
+}
+
 export type TransferProgress = (bytesDone: number) => void;
 
 function sleep(ms: number): Promise<void> {
@@ -200,7 +206,7 @@ function newerOf(a: RemoteFile, b: RemoteFile): RemoteFile {
 /** appProperties Geode writes. The path is NOT among them — it would overflow. */
 export interface GeodeAppProperties {
   /** Format version of the Drive-side layout. */
-  readonly v: '1' | '2';
+  readonly v: '1' | '2' | '3';
   /** Advisory encryption flag. The container MAGIC is what actually decides. */
   readonly enc: '0' | '1';
 }
@@ -387,8 +393,10 @@ export class DriveClient {
    * so a same-named folder made by hand in the Drive web UI is invisible and a
    * second one gets created. That is the cost of not asking for full Drive access.
    */
-  async ensureFolder(name: string): Promise<Result<DriveFileId>> {
-    const query = `mimeType='${FOLDER_MIME}' and name='${escapeQueryValue(name)}' and trashed=false`;
+  async findFolder(name: string, parent?: DriveFileId): Promise<Result<DriveFileId | null>> {
+    const query =
+      `mimeType='${FOLDER_MIME}' and name='${escapeQueryValue(name)}' and trashed=false` +
+      (parent === undefined ? '' : ` and '${escapeQueryValue(parent)}' in parents`);
     const response = await this.send({
       // Ordered, because Drive allows two folders with one name and returns them
       // in no particular order. Unordered, a vault whose folder got duplicated
@@ -413,14 +421,32 @@ export class DriveClient {
     }
 
     const existing = body.files?.[0];
-    if (existing !== undefined) return ok(driveFileId(existing.id));
+    if ((body.files?.length ?? 0) > 1) return err(ioError(`Ambiguous Drive folder: ${name}`));
+    return ok(existing === undefined ? null : driveFileId(existing.id));
+  }
+
+  async ensureFolder(name: string, parent?: DriveFileId): Promise<Result<DriveFileId>> {
+    const found = await this.findFolder(name, parent);
+    if (!found.ok) return found;
+    if (found.value !== null) return ok(found.value);
+    return this.createFolder(name, parent);
+  }
+
+  async createFolder(name: string, parent?: DriveFileId): Promise<Result<DriveFileId>> {
+    const id = await this.allocateFileId();
+    if (!id.ok) return id;
 
     const created = await this.sendForFile(
       {
         url: buildUrl(DRIVE_FILES, { fields: 'id,name' }),
         method: 'POST',
         contentType: 'application/json',
-        body: JSON.stringify({ name, mimeType: FOLDER_MIME }),
+        body: JSON.stringify({
+          id: id.value,
+          name,
+          mimeType: FOLDER_MIME,
+          parents: [parent ?? 'root'],
+        }),
       },
       'Creating the Drive folder',
     );
@@ -499,7 +525,7 @@ export class DriveClient {
    * A partial listing would look like a set of deleted files, so a failure on
    * any page fails the whole call rather than returning what it has.
    */
-  private async listChildren(folderId: DriveFileId): Promise<Result<readonly DriveFileDto[]>> {
+  async listChildren(folderId: DriveFileId): Promise<Result<readonly DriveFileDto[]>> {
     const entries: DriveFileDto[] = [];
     let pageToken: string | undefined;
 
@@ -788,33 +814,58 @@ export class DriveClient {
     method: 'POST' | 'PATCH',
     url: string,
     metadata: Record<string, unknown>,
-    content: Bytes,
+    content: Bytes | ByteSource,
     what: string,
     onProgress?: TransferProgress,
+    checkpoint?: { session: UploadSession | undefined; save: (url: string) => Promise<void> },
   ): Promise<Result<DriveFileDto>> {
-    const opened = await this.send({
-      url,
-      method,
-      contentType: 'application/json; charset=UTF-8',
-      headers: {
-        'X-Upload-Content-Type': 'application/octet-stream',
-        'X-Upload-Content-Length': String(content.length),
-      },
-      body: JSON.stringify(metadata),
-    });
-    if (!opened.ok) return opened;
-    if (opened.value.status < 200 || opened.value.status >= 300) {
-      return DriveClient.failure(opened.value, what);
+    let session = checkpoint?.session?.url;
+    let offset = 0;
+    if (session) {
+      if (!session.startsWith('https://www.googleapis.com/upload/'))
+        return err(networkError('Invalid upload session.'));
+      const probe = await this.send({
+        url: session,
+        method: 'PUT',
+        headers: { 'Content-Range': `bytes */${String(content.length)}` },
+        body: new ArrayBuffer(0),
+      });
+      if (!probe.ok) return probe;
+      if (probe.value.status === 308) offset = resumeOffset(probe.value) ?? 0;
+      else if (probe.value.status === 404 || probe.value.status === 410) session = undefined;
+      else if (probe.value.status >= 200 && probe.value.status < 300) {
+        const body = parseJson(probe.value.text);
+        return isDriveFileDto(body)
+          ? ok(body)
+          : err(networkError('Invalid completed upload response.'));
+      } else return DriveClient.failure(probe.value, what);
     }
+    if (!session) {
+      const opened = await this.send({
+        url,
+        method,
+        contentType: 'application/json; charset=UTF-8',
+        headers: {
+          'X-Upload-Content-Type': 'application/octet-stream',
+          'X-Upload-Content-Length': String(content.length),
+        },
+        body: JSON.stringify(metadata),
+      });
+      if (!opened.ok) return opened;
+      if (opened.value.status < 200 || opened.value.status >= 300) {
+        return DriveClient.failure(opened.value, what);
+      }
 
-    const session = headerValue(opened.value.headers, 'location');
-    if (session === null || session.length === 0) {
-      return err(networkError(`${what} failed: Drive did not open an upload session.`));
+      const location = headerValue(opened.value.headers, 'location');
+      if (!location?.startsWith('https://www.googleapis.com/upload/')) {
+        return err(networkError(`${what} failed: Drive did not open an upload session.`));
+      }
+
+      session = location;
+      await checkpoint?.save(session);
     }
-
     const chunkBytes = uploadChunkSize(content.length);
 
-    let offset = 0;
     while (offset < content.length) {
       if (this.cancellation?.isCancelled() === true) {
         return err(cancelledError(`${what} stopped.`));
@@ -828,7 +879,11 @@ export class DriveClient {
         headers: {
           'Content-Range': `bytes ${String(offset)}-${String(end - 1)}/${String(content.length)}`,
         },
-        body: toArrayBuffer(content.subarray(offset, end)),
+        body: toArrayBuffer(
+          content instanceof Uint8Array
+            ? content.subarray(offset, end)
+            : await content.read(offset, end),
+        ),
       });
       if (!sent.ok) return sent;
 
@@ -836,7 +891,10 @@ export class DriveClient {
 
       // Not a redirect, whatever the number says: Drive means "send the rest".
       if (status === 308) {
-        offset = resumeOffset(sent.value) ?? end;
+        const next = resumeOffset(sent.value);
+        if (next === null || next <= offset || next > end)
+          return err(networkError('Invalid acknowledged upload range.'));
+        offset = next;
         onProgress?.(offset);
         continue;
       }
@@ -856,7 +914,7 @@ export class DriveClient {
     return err(networkError(`${what} ended without Drive confirming the file.`));
   }
 
-  private async allocateFileId(): Promise<Result<DriveFileId>> {
+  async allocateFileId(): Promise<Result<DriveFileId>> {
     const generated = await this.send({
       url: buildUrl(`${DRIVE_FILES}/generateIds`, { count: '1', space: 'drive', type: 'files' }),
       method: 'GET',
@@ -928,10 +986,53 @@ export class DriveClient {
     return created.ok ? id : created;
   }
 
+  async putSource(
+    id: DriveFileId,
+    create: boolean,
+    parent: DriveFileId,
+    name: string,
+    properties: GeodeAppProperties,
+    source: ByteSource,
+    progress: TransferProgress,
+    checkpoint?: { session: UploadSession | undefined; save: (url: string) => Promise<void> },
+  ): Promise<Result<DriveFileDto>> {
+    const metadata = create
+      ? { id, name, parents: [parent], appProperties: properties }
+      : { appProperties: properties };
+    if (source.length <= MULTIPART_MAX_BYTES) {
+      const part = this.buildMultipart(metadata, await source.read(0, source.length));
+      const saved = await this.sendForFile(
+        {
+          url: buildUrl(create ? DRIVE_UPLOAD : `${DRIVE_UPLOAD}/${encodeURIComponent(id)}`, {
+            uploadType: 'multipart',
+            fields: FILE_FIELDS,
+          }),
+          method: create ? 'POST' : 'PATCH',
+          ...part,
+        },
+        `Writing ${name}`,
+      );
+      if (saved.ok) progress(source.length);
+      return saved;
+    }
+    return this.uploadResumable(
+      create ? 'POST' : 'PATCH',
+      buildUrl(create ? DRIVE_UPLOAD : `${DRIVE_UPLOAD}/${encodeURIComponent(id)}`, {
+        uploadType: 'resumable',
+        fields: FILE_FIELDS,
+      }),
+      metadata,
+      source,
+      `Uploading ${name}`,
+      progress,
+      checkpoint,
+    );
+  }
+
   /** Creates a new file in the folder. */
   async upload(
     folderId: DriveFileId,
-    name: DriveName,
+    name: string,
     content: Bytes,
     properties: GeodeAppProperties,
     onProgress?: TransferProgress,
@@ -1017,6 +1118,56 @@ export class DriveClient {
       },
       `Renaming ${name}`,
     );
+  }
+
+  async relocate(
+    id: DriveFileId,
+    parent: DriveFileId,
+    destination: DriveFileId,
+    name: string,
+  ): Promise<Result<DriveFileDto>> {
+    return this.sendForFile(
+      {
+        url: buildUrl(`${DRIVE_FILES}/${encodeURIComponent(id)}`, {
+          fields: FILE_FIELDS,
+          ...(parent === destination ? {} : { addParents: destination, removeParents: parent }),
+        }),
+        method: 'PATCH',
+        contentType: 'application/json',
+        body: JSON.stringify({ name }),
+      },
+      `Moving ${name}`,
+    );
+  }
+
+  async metadata(id: DriveFileId): Promise<Result<DriveFileDto>> {
+    return this.sendForFile(
+      {
+        url: buildUrl(`${DRIVE_FILES}/${encodeURIComponent(id)}`, { fields: FILE_FIELDS }),
+        method: 'GET',
+      },
+      'Checking Drive file',
+    );
+  }
+
+  async range(id: DriveFileId, start: number, end: number, total: number): Promise<Result<Bytes>> {
+    const reply = await this.send({
+      url: buildUrl(`${DRIVE_FILES}/${encodeURIComponent(id)}`, { alt: 'media' }),
+      method: 'GET',
+      headers: { Range: `bytes=${String(start)}-${String(end - 1)}` },
+    });
+    if (!reply.ok) return reply;
+    const r = reply.value;
+    if (r.status !== 206 && !(r.status === 200 && start === 0 && end === total))
+      return DriveClient.failure(r, 'Reading a file range');
+    if (
+      (r.status === 206 &&
+        headerValue(r.headers, 'content-range') !==
+          `bytes ${String(start)}-${String(end - 1)}/${String(total)}`) ||
+      r.arrayBuffer.byteLength !== end - start
+    )
+      return err(networkError('Drive returned an unexpected file range.'));
+    return ok(new Uint8Array(r.arrayBuffer));
   }
 
   /** Rewrites a file's appProperties. Only called when the encryption flag flips. */

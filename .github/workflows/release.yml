@@ -59,13 +59,8 @@ jobs:
       - name: Verify golden vectors against the standalone decryptor
         run: npm run verify:vectors
 
-      - name: Check the bundle carries no Node APIs
-        run: |
-          if grep -qE 'require\("(fs|path|crypto|os|node:)' main.js; then
-            echo "::error::main.js references a Node builtin — it would break on mobile"
-            exit 1
-          fi
-          test -s main.js
+      - name: Load the bundle and scan a vault with a mobile adapter
+        run: node tools/check-mobile-bundle.mjs
 
       # Assets must be uploaded individually. Obsidian's installer fetches
       # main.js and manifest.json straight off the release; a .zip is invisible to it.
@@ -75,7 +70,11 @@ jobs:
         run: |
           assets="main.js manifest.json"
           [ -f styles.css ] && assets="$assets styles.css"
+          notes=(--generate-notes)
+          if [ -f "docs/releases/$GITHUB_REF_NAME.md" ]; then
+            notes=(--notes-file "docs/releases/$GITHUB_REF_NAME.md")
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes \
+            "${notes[@]}" \
             $assets
